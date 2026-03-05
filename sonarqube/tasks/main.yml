@@ -1,0 +1,132 @@
+---
+- name: Update apt cache
+  apt:
+    update_cache: yes
+
+- name: Install required packages
+  apt:
+    name:
+      - openjdk-17-jdk
+      - unzip
+      - wget
+      - postgresql
+      - python3-psycopg2
+    state: present
+
+- name: Ensure PostgreSQL is running
+  service:
+    name: postgresql
+    state: started
+    enabled: yes
+
+# ---------------------------
+# Database Setup
+# ---------------------------
+
+- name: Create SonarQube database if not exists
+  shell: |
+    sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname='sonarqube'" | grep -q 1 || sudo -u postgres createdb sonarqube
+  become: yes
+
+- name: Create SonarQube user if not exists
+  shell: |
+    sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname='sonar'" | grep -q 1 || sudo -u postgres psql -c "CREATE USER sonar WITH ENCRYPTED PASSWORD 'sonar';"
+  become: yes
+
+- name: Grant privileges to sonar user
+  shell: |
+    sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE sonarqube TO sonar;"
+  become: yes
+
+# ---------------------------
+# SonarQube Installation
+# ---------------------------
+
+- name: Download SonarQube
+  get_url:
+    url: https://binaries.sonarsource.com/Distribution/sonarqube/sonarqube-10.3.0.82913.zip
+    dest: /opt/sonarqube.zip
+
+- name: Extract SonarQube
+  unarchive:
+    src: /opt/sonarqube.zip
+    dest: /opt/
+    remote_src: yes
+
+- name: Rename SonarQube directory
+  command: mv /opt/sonarqube-10.3.0.82913 /opt/sonarqube
+  args:
+    creates: /opt/sonarqube
+
+# ---------------------------
+# Create sonar system user
+# ---------------------------
+
+- name: Create sonar user
+  user:
+    name: sonar
+    system: yes
+    shell: /bin/false
+
+- name: Change ownership of SonarQube directory
+  file:
+    path: /opt/sonarqube
+    owner: sonar
+    group: sonar
+    recurse: yes
+
+# ---------------------------
+# Configure SonarQube
+# ---------------------------
+
+- name: Configure SonarQube database connection
+  lineinfile:
+    path: /opt/sonarqube/conf/sonar.properties
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+  loop:
+    - { regexp: '^#?sonar.jdbc.username=', line: 'sonar.jdbc.username=sonar' }
+    - { regexp: '^#?sonar.jdbc.password=', line: 'sonar.jdbc.password=sonar' }
+    - { regexp: '^#?sonar.jdbc.url=', line: 'sonar.jdbc.url=jdbc:postgresql://localhost/sonarqube' }
+
+# ---------------------------
+# Systemd Service
+# ---------------------------
+
+- name: Create SonarQube systemd service
+  copy:
+    dest: /etc/systemd/system/sonarqube.service
+    content: |
+      [Unit]
+      Description=SonarQube service
+      After=syslog.target network.target
+
+      [Service]
+      Type=forking
+      User=sonar
+      Group=sonar
+      ExecStart=/opt/sonarqube/bin/linux-x86-64/sonar.sh start
+      ExecStop=/opt/sonarqube/bin/linux-x86-64/sonar.sh stop
+      Restart=always
+      LimitNOFILE=65536
+      LimitNPROC=4096
+
+      [Install]
+      WantedBy=multi-user.target
+  become: yes
+
+- name: Reload systemd
+  command: systemctl daemon-reload
+  become: yes
+
+- name: Enable SonarQube service
+  service:
+    name: sonarqube
+    enabled: yes
+  become: yes
+
+- name: Start SonarQube service
+  service:
+    name: sonarqube
+    state: started
+  become: yes
